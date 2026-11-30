@@ -7,6 +7,9 @@ package fetcher
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -16,6 +19,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+
+	ferror "github.com/fission/fission/pkg/error"
 )
 
 // fakeRuntime is the runtime container as the watchdog sees it.
@@ -215,4 +220,38 @@ func TestRuntimeRestartsIgnoresFetcher(t *testing.T) {
 		{Name: "nodejs-graphql", RestartCount: 1},
 	}}}
 	assert.Equal(t, int32(1), runtimeRestarts(pod))
+}
+
+func TestRuntimeAlreadySpecialized(t *testing.T) {
+	t.Parallel()
+	// What SpecializePod returns for a runtime's answer (ferror.MakeErrorFromHTTP).
+	answer := func(code int, body string) error {
+		rec := httptest.NewRecorder()
+		rec.WriteHeader(code)
+		_, _ = rec.WriteString(body)
+		return fmt.Errorf("error specializing function pod: %w", ferror.MakeErrorFromHTTP(rec.Result()))
+	}
+	for _, tc := range []struct {
+		name string
+		code int
+		err  error
+		want bool
+	}{
+		{"nodejs-graphql already specialized", http.StatusBadRequest,
+			answer(http.StatusBadRequest, `{"error":"Not a generic container","message":"Container already specialized"}`), true},
+		{"upstream env already specialized", http.StatusBadRequest,
+			answer(http.StatusBadRequest, `{"error":"Not a generic container"}`), true},
+		{"load failed in user code", http.StatusInternalServerError,
+			answer(http.StatusInternalServerError, `{"error":"Connection is closed."}`), false},
+		{"other bad request", http.StatusBadRequest,
+			answer(http.StatusBadRequest, `{"error":"bad archive"}`), false},
+		{"not specialized yet (503)", http.StatusServiceUnavailable,
+			answer(http.StatusServiceUnavailable, `{"error":"Not a generic container","message":"Container not specialized yet"}`), false},
+		{"success", http.StatusOK, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, runtimeAlreadySpecialized(tc.code, tc.err))
+		})
+	}
 }

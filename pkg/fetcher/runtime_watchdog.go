@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -103,6 +105,19 @@ func (w *runtimeWatchdog) recover(ctx context.Context) bool {
 	}
 }
 
+// runtimeAlreadySpecialized reports a load call the runtime refused because
+// it already holds user code (every env answers 400 "Not a generic
+// container"). A runtime the kubelet restarted comes up generic and accepts
+// the load, so this answer means there is nothing to replay. The restart
+// count lags the container (kubelet status sync): a restart just before the
+// first successful specialization is counted after the baseline was read,
+// and without this check the watchdog then retried forever with the pod
+// unready while the runtime served fine (2026-11-30, two lambdas stuck 1/2).
+func runtimeAlreadySpecialized(code int, err error) bool {
+	return err != nil && code == http.StatusBadRequest &&
+		strings.Contains(err.Error(), "Not a generic container")
+}
+
 func runtimeRestarts(pod *apiv1.Pod) int32 {
 	var total int32
 	for _, s := range pod.Status.ContainerStatuses {
@@ -158,7 +173,11 @@ func (fetcher *Fetcher) WatchRuntime(fetchReq FunctionFetchRequest, loadReq Func
 		restarts: fetcher.podRuntimeRestarts,
 		alive:    runtimePortAlive,
 		respecialize: func(ctx context.Context) error {
-			_, err := fetcher.SpecializePod(ctx, fetchReq, loadReq)
+			code, err := fetcher.SpecializePod(ctx, fetchReq, loadReq)
+			if runtimeAlreadySpecialized(code, err) {
+				logger.Info("runtime already specialized - nothing to replay")
+				return nil
+			}
 			return err
 		},
 		setReady:     setReady,
