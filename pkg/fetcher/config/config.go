@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -359,7 +360,8 @@ func (cfg *Config) addFetcherToPodSpecWithCommand(podSpec *apiv1.PodSpec, mainCo
 		ImagePullPolicy:        cfg.fetcherImagePullPolicy,
 		TerminationMessagePath: "/dev/termination-log",
 		VolumeMounts:           mounts,
-		Resources:              cfg.resourceRequirements,
+		// a copy: the merge with the Environment's podspec writes into it
+		Resources: *cfg.resourceRequirements.DeepCopy(),
 		ReadinessProbe: &apiv1.Probe{
 			InitialDelaySeconds: 1,
 			PeriodSeconds:       1,
@@ -418,7 +420,7 @@ func (cfg *Config) addFetcherToPodSpecWithCommand(podSpec *apiv1.PodSpec, mainCo
 		}
 
 		found = true
-		container.VolumeMounts = append(container.VolumeMounts, mounts...)
+		container.VolumeMounts = append(slices.Clone(container.VolumeMounts), mounts...)
 		podSpec.Containers[ix] = container
 	}
 	if !found {

@@ -7,6 +7,7 @@ package otel
 import (
 	"context"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -237,5 +238,10 @@ func OtelEnvForContainer() []apiv1.EnvVar {
 
 		}
 	}
+	// os.Environ follows the process environment, whose order is not stable
+	// across restarts of the same pod spec. The list lands in every function
+	// pod template, so an unsorted list made each new executor "change" every
+	// template and roll every function (2026-11-30).
+	slices.SortFunc(otelEnvs, func(a, b apiv1.EnvVar) int { return strings.Compare(a.Name, b.Name) })
 	return otelEnvs
 }
