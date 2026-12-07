@@ -7,6 +7,18 @@ metadata:
     svc: executor
 spec:
   replicas: {{ .Values.executor.replicas | default 1 }}
+  {{- if and .Values.executor.leaderElection.enabled (gt (int (.Values.executor.replicas | default 1)) 1) }}
+  {{- /* Leader-elected copies: /readyz is 503 on every standby, so only one
+       pod is ever Ready. Any maxUnavailable below the copy count can never
+       remove the old leader (the rollout stalls) and helm --wait waits for
+       Ready pods that never come. Roll all at once, overlap-free (maxSurge
+       0): the old leader releases its lease on shutdown, a new pod takes it. */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: {{ int .Values.executor.replicas }}
+  {{- else }}
   {{- with .Values.executor.strategy }}
   strategy:
     {{- if eq (.type | default "RollingUpdate") "Recreate" }}
@@ -20,6 +32,7 @@ spec:
     {{- else }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:

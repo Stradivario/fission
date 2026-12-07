@@ -265,7 +265,11 @@ executor:
   ##
   ## This default also composes with HA (replicas > 1 + leaderElection):
   ## pods roll one at a time and a dying leader releases its lease to a
-  ## standby. Never set maxUnavailable: 0 with leaderElection — /readyz
+  ## standby. With replicas > 1 + leaderElection the chart (1.30.5+) ignores
+  ## this and rolls all copies at once (maxSurge 0, maxUnavailable =
+  ## replicas): only the leader is ever Ready, so a smaller maxUnavailable
+  ## can never remove the old leader and helm --wait never sees enough
+  ## Ready pods. Never set maxUnavailable: 0 with leaderElection — /readyz
   ## answers 503 on non-leaders, so a surged pod can never become Ready
   ## while the old one holds the lease, and the rollout deadlocks.
   ##

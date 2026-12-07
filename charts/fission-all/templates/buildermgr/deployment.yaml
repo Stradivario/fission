@@ -7,6 +7,15 @@ metadata:
     svc: buildermgr
 spec:
   replicas: {{ dig "replicas" 1 (.Values.buildermgr | default dict) }}
+  {{- $bmReplicas := int (dig "replicas" 1 (.Values.buildermgr | default dict)) }}
+  {{- if and (dig "leaderElection" "enabled" false (.Values.buildermgr | default dict)) (gt $bmReplicas 1) }}
+  {{- /* /readyz is leader-only (see executor): roll all copies at once. */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: {{ $bmReplicas }}
+  {{- end }}
   selector:
     matchLabels:
       svc: buildermgr
