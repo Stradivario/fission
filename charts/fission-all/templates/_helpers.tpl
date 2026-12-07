@@ -735,3 +735,23 @@ way from the values file that caused it.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Spread a component's replicas across machines (feature fission-high-availability):
+with 2+ replicas, one pod per node where possible, so losing one machine never
+takes every copy. ScheduleAnyway: a cluster with fewer nodes still schedules
+them all, and no pod-template-hash matchLabelKeys - inside a vCluster the
+syncer copies pods to the host, which refuses that combination.
+Usage: {{ include "fission.spreadAcrossNodes" (list "executor" $replicas) | nindent 6 }}
+*/}}
+{{- define "fission.spreadAcrossNodes" -}}
+{{- if ge (int (index . 1)) 2 -}}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        svc: {{ index . 0 }}
+{{- end -}}
+{{- end -}}

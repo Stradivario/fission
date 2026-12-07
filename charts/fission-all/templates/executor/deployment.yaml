@@ -213,6 +213,7 @@ spec:
         terminationMessagePolicy: {{ .Values.terminationMessagePolicy }}
         {{- end }}
       serviceAccountName: fission-executor
+      {{- include "fission.spreadAcrossNodes" (list "executor" (.Values.executor.replicas | default 1)) | nindent 6 }}
       {{- with .Values.executor.terminationGracePeriodSeconds }}
       terminationGracePeriodSeconds: {{ . }}
       {{- end }}

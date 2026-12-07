@@ -132,6 +132,7 @@ spec:
         terminationMessagePolicy: {{ .Values.terminationMessagePolicy }}
         {{- end }}
       serviceAccountName: fission-buildermgr
+      {{- include "fission.spreadAcrossNodes" (list "buildermgr" (dig "replicas" 1 (.Values.buildermgr | default dict))) | nindent 6 }}
       {{- if or .Values.builderPodSpec.enabled .Values.coverage.enabled }}
       volumes:
       {{- if .Values.builderPodSpec.enabled }}
