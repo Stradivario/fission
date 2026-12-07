@@ -1,0 +1,24 @@
+{{- /*
+The priority class of the control plane (feature fission-high-availability):
+with systemPriorityClass.create and priorityClassName set to its name, the
+chart makes the class, so a cluster never gets pods naming a class it lacks
+(they would not start). A class that already exists (made by Lambforge's
+"system priority" action) is left alone - helm cannot adopt an object it did
+not create. Kept on uninstall: other namespaces' pods may use it.
+*/ -}}
+{{- with .Values.systemPriorityClass }}
+{{- if .create }}
+{{- if not (lookup "scheduling.k8s.io/v1" "PriorityClass" "" .name) }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ .name }}
+  annotations:
+    helm.sh/resource-policy: keep
+value: {{ .value | int }}
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: Lambforge platform pods (Fission control plane, KEDA, ingress, agent) - preempt function pods instead of waiting behind them.
+{{- end }}
+{{- end }}
+{{- end }}
