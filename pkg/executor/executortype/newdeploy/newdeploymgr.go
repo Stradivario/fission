@@ -916,14 +916,33 @@ func (deploy *NewDeploy) updateFuncDeploymentFrom(ctx context.Context, fn *fv1.F
 	// A Deployment's selector is immutable. It is stable across a function's
 	// code/secret/HPA updates, but changes when the function's environment
 	// reference changes (the environment UID is part of the selector labels). An
-	// in-place Update with a different selector is rejected by the API server, so
-	// skip the rebuild and leave the existing pods serving — matching the old
-	// informer handler, which logged the rejected Update and moved on. Returning
-	// nil (not an error) avoids requeuing forever against a permanently immutable
-	// field.
+	// in-place Update with a different selector is rejected by the API server.
 	if !apiequality.Semantic.DeepEqual(existingDepl.Spec.Selector, newDeployment.Spec.Selector) {
-		deploy.logger.Info("deployment selector changed (e.g. environment reference changed); cannot update in place, leaving existing deployment",
+		// Leaving the old Deployment (as before) froze the function: every later
+		// update was skipped while the deploy looked successful (Lambforge,
+		// 2026-12-10, after an environment was deleted and re-created). Replace
+		// it instead: the Deployment goes (background propagation removes the
+		// object at once), the Service is re-pointed at the new labels, and the
+		// new Deployment is created from the current spec. Short gap while the
+		// new pods start.
+		deploy.logger.Info("deployment selector changed (e.g. environment re-created); replacing the deployment",
 			"deployment", fnObjName, "function", fn.Name)
+		if err := deploy.deleteDeployment(ctx, ns, fnObjName); err != nil && !k8sErrs.IsNotFound(err) {
+			deploy.updateStatus(fn, err, "failed to delete deployment with a stale selector")
+			return err
+		}
+		if _, err := deploy.createOrGetSvc(ctx, fn, deployLabels, deployAnnotations, fnObjName, ns); err != nil {
+			deploy.updateStatus(fn, err, "failed to re-point the service at the replaced deployment")
+			return err
+		}
+		if _, err := deploy.kubernetesClient.AppsV1().Deployments(ns).Create(ctx, newDeployment, metav1.CreateOptions{}); err != nil {
+			// AlreadyExists = the delete has not finished yet: the error requeues
+			deploy.updateStatus(fn, err, "failed to create the replacement deployment")
+			return err
+		}
+		if rerr := deploy.fsCache.Rekey(fsvc, &fn.ObjectMeta); rerr != nil {
+			deploy.logger.Error(rerr, "failed to re-key the function's cache entry after replacement", "function", fn.Name)
+		}
 		return nil
 	}
 

@@ -83,6 +83,22 @@ func TestCreateOrAdoptService(t *testing.T) {
 		assert.Equal(t, map[string]string{"fn": name}, got.Spec.Selector, "spec selector should be overwritten from desired")
 	})
 
+	t.Run("re-points a managed service whose selector drifted", func(t *testing.T) {
+		t.Parallel()
+		// same instance, managed-by set: only the selector is stale (the
+		// function's environment was re-created, its UID is in the selector)
+		stale := desiredService(name, instanceID)
+		stale.Namespace = ns
+		stale.Spec.Selector = map[string]string{"fn": name, "environmentUid": "old"}
+		client := fake.NewClientset(stale)
+
+		got, created, err := CreateOrAdoptService(t.Context(), client, logr.Discard(), instanceID, ns, desiredService(name, instanceID))
+		require.NoError(t, err)
+		assert.False(t, created)
+		require.NotNil(t, got)
+		assert.Equal(t, map[string]string{"fn": name}, got.Spec.Selector, "a drifted selector leaves the service without endpoints")
+	})
+
 	t.Run("adopts service owned by a different instance", func(t *testing.T) {
 		t.Parallel()
 		orphan := desiredService(name, "other-instance") // managed-by set, but foreign instance id

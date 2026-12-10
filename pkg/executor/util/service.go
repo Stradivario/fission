@@ -6,6 +6,7 @@ package util
 
 import (
 	"context"
+	"maps"
 
 	"github.com/go-logr/logr"
 	apiv1 "k8s.io/api/core/v1"
@@ -40,8 +41,12 @@ func CreateOrAdoptService(ctx context.Context, kubeClient kubernetes.Interface, 
 	if err == nil {
 		// to adopt orphan service (the managed-by check upgrades Services
 		// created before RFC-0002 so their slices become router-visible)
+		// A selector that no longer matches the desired one (the function's
+		// environment was re-created: its UID is part of the selector) leaves
+		// the Service with no endpoints - re-adopt it so it selects the new pods.
 		if existingSvc.Annotations[fv1.EXECUTOR_INSTANCEID_LABEL] != instanceID ||
-			existingSvc.Labels[fv1.MANAGED_BY_LABEL] != fv1.MANAGED_BY_VALUE {
+			existingSvc.Labels[fv1.MANAGED_BY_LABEL] != fv1.MANAGED_BY_VALUE ||
+			!maps.Equal(existingSvc.Spec.Selector, desired.Spec.Selector) {
 			existingSvc.Annotations = desired.Annotations
 			existingSvc.Labels = desired.Labels
 			existingSvc.OwnerReferences = desired.OwnerReferences
