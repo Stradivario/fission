@@ -200,7 +200,9 @@ fetcher:
   ## image represents the image of the fetcher component.
   image: fetcher
   ## imageTag represents the tag of the image of the fetcher component.
-  imageTag: v1.30.3-watch-all-namespaces
+  ## Kept at v1.30.2 on purpose (no fetcher change since): a new fetcher tag makes the executor
+  ## recreate EVERY function pod at once, which overloads a small cluster.
+  imageTag: v1.30.2-watch-all-namespaces
   ## allowInsecureRegistries is a comma-separated list of registry hosts
   ## (host[:port]) permitted to serve OCI package images over plain HTTP.
   ## Default empty: registries must serve TLS (localhost and private RFC-1918
