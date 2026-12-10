@@ -55,6 +55,7 @@ spec:
         {{- include "coverage.volumemount" . | indent 8 }}
         {{- end }}
       serviceAccountName: fission-timer
+      {{- include "fission.spreadAcrossNodes" (list "timer" (dig "replicas" 1 (.Values.timer | default dict))) | nindent 6 }}
       {{- if .Values.coverage.enabled }}
       volumes:
       {{- include "coverage.volume" . | indent 6 }}
