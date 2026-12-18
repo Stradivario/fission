@@ -148,5 +148,8 @@ The CLI (`cmd/fission-cli` + `pkg/fission-cli/`) talks to Kubernetes directly th
   Calling Release for an executor-resolved entry (or skipping UnTap for one) corrupts the executor's concurrency accounting — when touching `pkg/router/transport.go` or the resolvers, check which mode owns the entry (`Release != nil` ⟺ router-admitted).
 - gorilla/mux's `Route.Methods()` **uppercases the slice it is handed in place** and keeps it as the route's matcher — passing a shared slice (an informer-owned object's field, or the route table's canonical spec) mutates the owner AND races the still-serving previous mux's matcher under churn.
   Always pass a clone (`registerRouteShape` does); the race only surfaces under `-race` with concurrent build+serve.
+- newdeploy `createOrGetDeployment` floors MinScale 0 to one pod **only on the request path**.
+  Background creates (the Function reconciler, `AdoptExistingResources`, an executor-type change) run with `withBackgroundCreate(ctx)`: a scale-to-zero function stays at zero and stays out of the fscache, so the first request takes the scaling create path.
+  Before this (fork v1.30.5) every executor restart woke sleeping functions, and one whose backend also slept looped create -> specialize timeout -> cleanup -> create.
 - `EXECUTOR_SPECIALIZATION_CONCURRENCY` bounds **one semaphore shared by all executor types**: a small bound lets newdeploy's minutes-long `waitForDeployment` holds starve poolmgr's ~100ms specializations (head-of-line blocking; surfaced as mass cold-start timeouts in CI).
   Leave it 0 (unbounded) unless poolmgr-only pressure is the proven problem.
