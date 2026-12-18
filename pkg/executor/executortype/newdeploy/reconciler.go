@@ -62,6 +62,8 @@ func (deploy *NewDeploy) DeleteFunction(ctx context.Context, fn *fv1.Function) e
 // request path also recreates on the next invocation; this keeps MinScale>0
 // functions warm without waiting for one.)
 func reconcileNewdeployFunc(ctx context.Context, mgr funcManager, old, fn *fv1.Function) error {
+	// no request waits on a reconcile: a scale-to-zero function stays at zero
+	ctx = withBackgroundCreate(ctx)
 	if old == nil {
 		return createAndConverge(ctx, mgr, fn)
 	}

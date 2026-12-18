@@ -311,7 +311,7 @@ func (deploy *NewDeploy) RefreshFuncPods(ctx context.Context, logger logr.Logger
 func (deploy *NewDeploy) AdoptExistingResources(ctx context.Context) {
 	executorUtils.AdoptFunctions(ctx, deploy.logger, deploy.fissionClient, fv1.ExecutorTypeNewdeploy,
 		func(ctx context.Context, fn *fv1.Function) error {
-			_, err := deploy.createFunction(ctx, fn)
+			_, err := deploy.createFunction(withBackgroundCreate(ctx), fn)
 			return err
 		})
 }
@@ -550,6 +550,13 @@ func (deploy *NewDeploy) fnCreate(ctx context.Context, fn *fv1.Function) (*fscac
 		return nil, fmt.Errorf("error creating HPA %s: %w", objName, err)
 	}
 
+	// A background create of a function at zero replicas: the objects exist,
+	// but there is no pod to serve - leave it out of the cache so the first
+	// request takes the create path that scales it up.
+	if isBackgroundCreate(ctx) && depl.Spec.Replicas != nil && *depl.Spec.Replicas == 0 {
+		return nil, nil
+	}
+
 	kubeObjRefs := []apiv1.ObjectReference{
 		{
 			// obj.TypeMeta.Kind does not work hence this, needs investigation and a fix
@@ -715,7 +722,7 @@ func (deploy *NewDeploy) updateFunction(ctx context.Context, oldFn *fv1.Function
 		deploy.logger.Info("function type changed to new deployment, creating resources",
 			"old_function", oldFn.ObjectMeta,
 			"new_function", newFn.ObjectMeta)
-		_, err := deploy.createFunction(ctx, newFn)
+		_, err := deploy.createFunction(withBackgroundCreate(ctx), newFn)
 		if err != nil {
 			deploy.updateStatus(oldFn, err, "error changing the function's type to newdeploy")
 		}

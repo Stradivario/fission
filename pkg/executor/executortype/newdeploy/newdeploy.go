@@ -51,16 +51,31 @@ func adoptDeployment(existing, desired *appsv1.Deployment) {
 	}
 }
 
+type backgroundCreateKey struct{}
+
+// withBackgroundCreate marks ctx as a create no request is waiting for.
+func withBackgroundCreate(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundCreateKey{}, true)
+}
+
+func isBackgroundCreate(ctx context.Context) bool {
+	v, _ := ctx.Value(backgroundCreateKey{}).(bool)
+	return v
+}
+
 func (deploy *NewDeploy) createOrGetDeployment(ctx context.Context, fn *fv1.Function, env *fv1.Environment,
 	deployName string, deployLabels map[string]string, deployAnnotations map[string]string, deployNamespace string) (*appsv1.Deployment, error) {
 
 	specializationTimeout := fn.Spec.InvokeStrategy.ExecutionStrategy.SpecializationTimeout
 	minScale := int32(fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale)
 
-	// Always scale to at least one pod when createOrGetDeployment
-	// is called. The idleObjectReaper will scale-in the deployment
-	// later if no requests to the function.
-	if minScale <= 0 {
+	// A request needs a pod: scale to at least one when createOrGetDeployment
+	// serves one. A background create (reconcile after an executor restart,
+	// adopt) keeps a scale-to-zero function at zero - forcing one pod there
+	// woke sleeping functions and, when their backends were asleep too, looped
+	// create -> specialize timeout -> cleanup -> create (Lambforge 2026-12-14,
+	// 2026-12-18). The first request still scales it up through this path.
+	if minScale <= 0 && !isBackgroundCreate(ctx) {
 		minScale = 1
 	}
 
