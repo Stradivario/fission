@@ -1,7 +1,7 @@
 apiVersion: v2
 name: fission-all
-version: 1.30.9-watch-all-namespaces
-appVersion: v1.30.4-watch-all-namespaces
+version: 1.30.10-watch-all-namespaces
+appVersion: v1.30.5-watch-all-namespaces
 description: Fission is a fast serverless framework for Kubernetes.
 kubeVersion: ">=1.32.0-0"
 home: https://fission.io/
