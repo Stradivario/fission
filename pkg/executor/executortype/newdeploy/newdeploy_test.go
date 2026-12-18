@@ -5,14 +5,19 @@
 package newdeploy
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
 	ferror "github.com/fission/fission/pkg/error"
@@ -26,6 +31,83 @@ import (
 )
 
 const envCName = "newdeploy-test-env"
+
+func TestWaitForBuild(t *testing.T) {
+	fnFor := func(pkgName, pkgNs string) *fv1.Function {
+		return &fv1.Function{
+			ObjectMeta: metav1.ObjectMeta{Name: "fn", Namespace: "default"},
+			Spec: fv1.FunctionSpec{
+				Package: fv1.FunctionPackageRef{
+					PackageRef: fv1.PackageRef{Name: pkgName, Namespace: pkgNs},
+				},
+			},
+		}
+	}
+	pkgWith := func(status fv1.BuildStatus) *fv1.Package {
+		p := &fv1.Package{ObjectMeta: metav1.ObjectMeta{Name: "pkg", Namespace: "default"}}
+		p.Status.BuildStatus = status
+		return p
+	}
+	newDeploy := func(objs ...runtime.Object) *NewDeploy {
+		return &NewDeploy{
+			logger:        loggerfactory.GetLogger(),
+			fissionClient: fissionfake.NewSimpleClientset(objs...),
+		}
+	}
+
+	t.Run("no package reference returns immediately", func(t *testing.T) {
+		require.NoError(t, newDeploy().waitForBuild(t.Context(), fnFor("", "")))
+	})
+
+	t.Run("succeeded build proceeds", func(t *testing.T) {
+		d := newDeploy(pkgWith(fv1.BuildStatusSucceeded))
+		require.NoError(t, d.waitForBuild(t.Context(), fnFor("pkg", "default")))
+	})
+
+	t.Run("none (deploy-only) build proceeds", func(t *testing.T) {
+		d := newDeploy(pkgWith(fv1.BuildStatusNone))
+		require.NoError(t, d.waitForBuild(t.Context(), fnFor("pkg", "default")))
+	})
+
+	t.Run("failed build is a terminal error", func(t *testing.T) {
+		d := newDeploy(pkgWith(fv1.BuildStatusFailed))
+		err := d.waitForBuild(t.Context(), fnFor("pkg", "default"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "build failed")
+	})
+
+	t.Run("slow build provisions anyway after the wait window", func(t *testing.T) {
+		t.Setenv("NEWDEPLOY_BUILD_WAIT_TIMEOUT", "1")
+		d := newDeploy(pkgWith(fv1.BuildStatusPending))
+		start := time.Now()
+		require.NoError(t, d.waitForBuild(t.Context(), fnFor("pkg", "default")))
+		assert.GreaterOrEqual(t, time.Since(start), 500*time.Millisecond,
+			"must poll at least one interval before falling back, not return immediately")
+	})
+
+	t.Run("cancelled context aborts the wait", func(t *testing.T) {
+		t.Setenv("NEWDEPLOY_BUILD_WAIT_TIMEOUT", "600")
+		d := newDeploy(pkgWith(fv1.BuildStatusPending))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, d.waitForBuild(ctx, fnFor("pkg", "default")), context.Canceled)
+	})
+
+	// A package that genuinely does not exist (deleted, or a Function
+	// referencing one that was never created) must fail fast — not block for
+	// the full defaultBuildWaitTimeout, which would otherwise hang a cold-start
+	// invocation for up to 10 minutes on a plain NotFound.
+	t.Run("missing package fails fast instead of waiting the full window", func(t *testing.T) {
+		t.Setenv("NEWDEPLOY_BUILD_WAIT_TIMEOUT", "600")
+		d := newDeploy() // no Package seeded: every Get returns NotFound
+		start := time.Now()
+		err := d.waitForBuild(t.Context(), fnFor("pkg", "default"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+		assert.Less(t, time.Since(start), 30*time.Second,
+			"a genuinely missing package must fail within the short NotFound grace period, not the full build-wait window")
+	})
+}
 
 // newTestNewDeploy returns a minimal NewDeploy wired up for unit tests of
 // getDeploymentSpec.
@@ -42,10 +124,8 @@ func newTestNewDeploy(t *testing.T) *NewDeploy {
 
 func newTestNewDeployEnv() *fv1.Environment {
 	return &fv1.Environment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      envCName,
-			Namespace: "default",
-		},
+		Name:      envCName,
+		Namespace: "default",
 		Spec: fv1.EnvironmentSpec{
 			Version: 1,
 			Runtime: fv1.Runtime{
@@ -57,10 +137,8 @@ func newTestNewDeployEnv() *fv1.Environment {
 
 func newTestNewDeployFunction() *fv1.Function {
 	return &fv1.Function{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "newdeploy-test-fn",
-			Namespace: "default",
-		},
+		Name:      "newdeploy-test-fn",
+		Namespace: "default",
 		Spec: fv1.FunctionSpec{
 			Environment: fv1.EnvironmentReference{
 				Name:      envCName,
@@ -159,7 +237,7 @@ func TestNewDeployFnDeleteCacheMiss(t *testing.T) {
 	fn := newTestNewDeployFunction()
 	fn.UID = "abcdef01-2345-6789-abcd-ef0123456789"
 
-	// fsCache is intentionally left empty so GetByFunctionUID misses.
+	// fsCache is intentionally left empty so ListByFunctionUID finds nothing.
 	require.NoError(t, deploy.fnDelete(t.Context(), fn),
 		"fnDelete must tolerate a cache miss and clean up by computed name")
 }
@@ -444,10 +522,86 @@ func TestNewDeployPodSpecRuntimePodSpecCannotIntroduceDuplicateSATokenMount(t *t
 		"the surviving mount must be backed by the projected SA token volume, not the user-supplied one")
 }
 
+// TestGetDeploymentSpecRuntimeClassFieldOnly asserts that
+// env.Spec.RuntimeClassName reaches the pod template's RuntimeClassName when
+// NO env.Spec.Runtime.PodSpec is set at all — the common case, and the one
+// that would silently pass if ApplyEnvRuntimeClass were wired inside the
+// "if env.Spec.Runtime.PodSpec != nil" block instead of unconditionally.
+func TestGetDeploymentSpecRuntimeClassFieldOnly(t *testing.T) {
+	deploy := newTestNewDeploy(t)
+	env := newTestNewDeployEnv()
+	env.Spec.RuntimeClassName = new("gvisor")
+	require.Nil(t, env.Spec.Runtime.PodSpec, "this test must exercise the no-PodSpec path")
+	fn := newTestNewDeployFunction()
+	ctx := t.Context()
+
+	replicas := int32(1)
+	deployment, err := deploy.getDeploymentSpec(
+		ctx, fn, env, &replicas,
+		"newdeploy-test-fn",
+		"default",
+		map[string]string{"app": "newdeploy-test"},
+		map[string]string{},
+	)
+	require.NoError(t, err)
+
+	require.NotNil(t, deployment.Spec.Template.Spec.RuntimeClassName)
+	assert.Equal(t, "gvisor", *deployment.Spec.Template.Spec.RuntimeClassName)
+}
+
+// TestGetDeploymentSpecRuntimeClassNilWhenUnset asserts that an env with no
+// RuntimeClassName leaves the pod template's RuntimeClassName nil.
+func TestGetDeploymentSpecRuntimeClassNilWhenUnset(t *testing.T) {
+	deploy := newTestNewDeploy(t)
+	env := newTestNewDeployEnv()
+	fn := newTestNewDeployFunction()
+	ctx := t.Context()
+
+	replicas := int32(1)
+	deployment, err := deploy.getDeploymentSpec(
+		ctx, fn, env, &replicas,
+		"newdeploy-test-fn",
+		"default",
+		map[string]string{"app": "newdeploy-test"},
+		map[string]string{},
+	)
+	require.NoError(t, err)
+
+	assert.Nil(t, deployment.Spec.Template.Spec.RuntimeClassName)
+}
+
+// TestGetDeploymentSpecRuntimeClassPodSpecOverridesField pins the precedence
+// rule: when both env.Spec.RuntimeClassName and env.Spec.Runtime.PodSpec.
+// RuntimeClassName are set to different values, the PodSpec's value wins.
+func TestGetDeploymentSpecRuntimeClassPodSpecOverridesField(t *testing.T) {
+	deploy := newTestNewDeploy(t)
+	env := newTestNewDeployEnv()
+	env.Spec.RuntimeClassName = new("gvisor")
+	env.Spec.Runtime.PodSpec = &apiv1.PodSpec{
+		RuntimeClassName: new("kata"),
+	}
+	fn := newTestNewDeployFunction()
+	ctx := t.Context()
+
+	replicas := int32(1)
+	deployment, err := deploy.getDeploymentSpec(
+		ctx, fn, env, &replicas,
+		"newdeploy-test-fn",
+		"default",
+		map[string]string{"app": "newdeploy-test"},
+		map[string]string{},
+	)
+	require.NoError(t, err)
+
+	require.NotNil(t, deployment.Spec.Template.Spec.RuntimeClassName)
+	assert.Equal(t, "kata", *deployment.Spec.Template.Spec.RuntimeClassName,
+		"env.Spec.Runtime.PodSpec.RuntimeClassName must win over env.Spec.RuntimeClassName")
+}
+
 func ociTestPackage(deployment fv1.Archive) *fv1.Package {
 	return &fv1.Package{
-		ObjectMeta: metav1.ObjectMeta{Name: "pkg-1", Namespace: "default"},
-		Spec:       fv1.PackageSpec{Deployment: deployment},
+		Name: "pkg-1", Namespace: "default",
+		Spec: fv1.PackageSpec{Deployment: deployment},
 	}
 }
 
@@ -566,4 +720,250 @@ func TestGetDeploymentSpecNonOCIUnchanged(t *testing.T) {
 		assert.Nil(t, v.Image, "tarball packages must not grow an image volume")
 	}
 	assert.Empty(t, dep.Spec.Template.Spec.ImagePullSecrets)
+}
+
+// TestGetDeploymentSpecDrainUntilIdle: an Environment with the drain-path
+// annotation gets an HTTP preStop on the runtime container and a pod grace
+// of functionTimeout + 10 s, while the fetcher keeps sleeping only the
+// environment's window (so an idle pod still stops quickly). Without the
+// annotation everything stays as before.
+func TestGetDeploymentSpecDrainUntilIdle(t *testing.T) {
+	build := func(t *testing.T, annotate bool) *apiv1.PodSpec {
+		deploy := newTestNewDeploy(t)
+		env := newTestNewDeployEnv()
+		window := int64(15)
+		env.Spec.TerminationGracePeriod = &window
+		if annotate {
+			env.Annotations = map[string]string{utils.DrainPathAnnotation: "/__drain"}
+		}
+		fn := newTestNewDeployFunction()
+		fn.Spec.FunctionTimeout = 300
+		replicas := int32(1)
+		deployment, err := deploy.getDeploymentSpec(
+			t.Context(), fn, env, &replicas,
+			"newdeploy-test-fn", "default",
+			map[string]string{"app": "newdeploy-test"}, map[string]string{},
+		)
+		require.NoError(t, err)
+		return &deployment.Spec.Template.Spec
+	}
+	runtimeOf := func(spec *apiv1.PodSpec, env string) *apiv1.Container {
+		for i := range spec.Containers {
+			if spec.Containers[i].Name == env {
+				return &spec.Containers[i]
+			}
+		}
+		return nil
+	}
+	envName := newTestNewDeployEnv().Name
+
+	t.Run("opted in", func(t *testing.T) {
+		spec := build(t, true)
+		require.NotNil(t, spec.TerminationGracePeriodSeconds)
+		assert.Equal(t, int64(310), *spec.TerminationGracePeriodSeconds)
+		rt := runtimeOf(spec, envName)
+		require.NotNil(t, rt)
+		require.NotNil(t, rt.Lifecycle.PreStop.HTTPGet)
+		assert.Equal(t, "/__drain", rt.Lifecycle.PreStop.HTTPGet.Path)
+		for _, c := range spec.Containers {
+			if c.Name != envName && c.Lifecycle != nil && c.Lifecycle.PreStop.Sleep != nil {
+				assert.Equal(t, int64(15), c.Lifecycle.PreStop.Sleep.Seconds,
+					"the fetcher sleeps only the environment's window")
+			}
+		}
+	})
+
+	t.Run("not opted in: today's sleep and grace", func(t *testing.T) {
+		spec := build(t, false)
+		assert.Equal(t, int64(15), *spec.TerminationGracePeriodSeconds)
+		rt := runtimeOf(spec, envName)
+		require.NotNil(t, rt)
+		require.NotNil(t, rt.Lifecycle.PreStop.Sleep)
+		assert.Equal(t, int64(15), rt.Lifecycle.PreStop.Sleep.Seconds)
+	})
+}
+
+// TestNewDeployScaleFromZeroWaitsForAvailability is the newdeploy side of the
+// scale-to-zero race reported in #3183. On the scale-from-zero path the
+// deployment status can still describe the pod the idle reaper is tearing
+// down, either because it was read before the scale request or because the
+// controller has not written a status for that request yet. A caller that
+// trusts such a status reports success while the Service has no endpoint and
+// the router forwards into it.
+func TestNewDeployScaleFromZeroWaitsForAvailability(t *testing.T) {
+	t.Parallel()
+
+	// Generation of the spec after the scale request.
+	const generation = 2
+
+	tests := []struct {
+		name string
+		// status is the deployment status served by the nth read, 1-based.
+		status func(read int) appsv1.DeploymentStatus
+	}{
+		{
+			// The copy createOrGetDeployment read before scaling up.
+			name: "pre-scale read still counts the terminating pod",
+			status: func(read int) appsv1.DeploymentStatus {
+				available := int32(0)
+				if read == 1 {
+					available = 1
+				}
+				return appsv1.DeploymentStatus{ObservedGeneration: generation, AvailableReplicas: available}
+			},
+		},
+		{
+			// Status is written asynchronously by the deployment controller, so
+			// every read up to the deadline can still describe the generation
+			// before the scale request.
+			name: "status has not caught up with the scale request",
+			status: func(int) appsv1.DeploymentStatus {
+				return appsv1.DeploymentStatus{ObservedGeneration: generation - 1, AvailableReplicas: 1}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newTestNewDeployEnv()
+			fn := newTestNewDeployFunction()
+			fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale = 0
+
+			ns := utils.DefaultNSResolver().GetFunctionNS(fn.Namespace)
+			zero := int32(0)
+			scaledIn := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "newdeploy-test-fn",
+					Namespace:   ns,
+					Generation:  generation,
+					Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: "test-instance"},
+				},
+				Spec: appsv1.DeploymentSpec{Replicas: &zero},
+			}
+
+			kubeClient := fake.NewClientset(scaledIn)
+			var reads int
+			kubeClient.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				depl := scaledIn.DeepCopy()
+				reads++
+				depl.Status = tc.status(reads)
+				return true, depl, nil
+			})
+			// The fake clientset has no built-in scale subresource for deployments.
+			kubeClient.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "scale" {
+					return false, nil, nil
+				}
+				// SAFETY: this reactor is registered for "update" and returns early unless the subresource is scale, so the action is an UpdateAction.
+				return true, action.(k8stesting.UpdateAction).GetObject(), nil
+			})
+
+			deploy := newTestNewDeploy(t)
+			deploy.kubernetesClient = kubeClient
+			deploy.instanceID = "test-instance"
+
+			// The deployment never becomes available in the fake cluster, so a
+			// correct implementation runs the readiness wait out to this deadline.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			_, err := deploy.createOrGetDeployment(ctx, fn, env, "newdeploy-test-fn",
+				map[string]string{"app": "newdeploy-test"}, map[string]string{}, ns)
+			require.Error(t, err, "scale-from-zero must not report success while no replica is available")
+			assert.ErrorIs(t, err, context.DeadlineExceeded,
+				"expected the readiness wait to run to its deadline, got: %v", err)
+			assert.ErrorIs(t, err, util.ErrDeploymentWaitTimeout,
+				"an existing-deployment wait timeout must not trigger the destroy path")
+		})
+	}
+}
+
+// TestNewDeployWaitTimeoutClassification is the newdeploy side of
+// TestContainerWaitTimeoutClassification: it covers the branch the
+// caller-context test above cannot reach, the wait's OWN timeout expiring.
+// With a caller context that never expires, the readiness wait runs out its
+// specializationTimeout window and returns the ErrDeploymentNotAvailable
+// sentinel; on an existing deployment that error must be wrapped in
+// ErrDeploymentWaitTimeout so destroyOnCreateError leaves the deployment
+// standing, while a timeout on the create path stays unwrapped and still
+// cleans up the half-created objects. The synctest bubble advances the
+// virtual clock through the window instantly.
+func TestNewDeployWaitTimeoutClassification(t *testing.T) {
+	// Generation of the spec after the scale request.
+	const generation = 2
+
+	t.Run("existing deployment's wait timeout is non-destructive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := newTestNewDeployEnv()
+			fn := newTestNewDeployFunction()
+			fn.Spec.InvokeStrategy.ExecutionStrategy.MinScale = 0
+
+			ns := utils.DefaultNSResolver().GetFunctionNS(fn.Namespace)
+			zero := int32(0)
+			scaledIn := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "newdeploy-test-fn",
+					Namespace:   ns,
+					Generation:  generation,
+					Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: "test-instance"},
+				},
+				Spec: appsv1.DeploymentSpec{Replicas: &zero},
+			}
+
+			kubeClient := fake.NewClientset(scaledIn)
+			// The status never catches up with the scale request, so the wait
+			// can only end at its own deadline.
+			kubeClient.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				depl := scaledIn.DeepCopy()
+				depl.Status = appsv1.DeploymentStatus{ObservedGeneration: generation - 1, AvailableReplicas: 1}
+				return true, depl, nil
+			})
+			// The fake clientset has no built-in scale subresource for deployments.
+			kubeClient.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "scale" {
+					return false, nil, nil
+				}
+				// SAFETY: this reactor is registered for "update" and returns early unless the subresource is scale, so the action is an UpdateAction.
+				return true, action.(k8stesting.UpdateAction).GetObject(), nil
+			})
+
+			deploy := newTestNewDeploy(t)
+			deploy.kubernetesClient = kubeClient
+			deploy.instanceID = "test-instance"
+
+			// The caller context carries no deadline: only the wait's own
+			// window can end the loop.
+			_, err := deploy.createOrGetDeployment(t.Context(), fn, env, "newdeploy-test-fn",
+				map[string]string{"app": "newdeploy-test"}, map[string]string{}, ns)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, util.ErrDeploymentNotAvailable,
+				"the wait's own timeout must surface the sentinel, not a context error")
+			assert.ErrorIs(t, err, util.ErrDeploymentWaitTimeout,
+				"an existing-deployment wait timeout must be wrapped for the destroy path")
+			assert.False(t, destroyOnCreateError(err),
+				"a wait timeout on an existing deployment must not trigger cleanup")
+		})
+	})
+
+	t.Run("create path's wait timeout stays destructive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := newTestNewDeployEnv()
+			fn := newTestNewDeployFunction()
+			deploy := newTestNewDeploy(t)
+
+			// No pre-existing deployment: createOrGetDeployment creates one,
+			// and the readiness wait for it can only end at its own deadline.
+			_, err := deploy.createOrGetDeployment(t.Context(), fn, env, "newdeploy-test-fn",
+				map[string]string{"app": "newdeploy-test"}, map[string]string{}, "default")
+			require.Error(t, err)
+			assert.ErrorIs(t, err, util.ErrDeploymentNotAvailable,
+				"the wait's own timeout must surface the sentinel, not a context error")
+			assert.NotErrorIs(t, err, util.ErrDeploymentWaitTimeout,
+				"a create-path timeout must stay unwrapped: the objects are half-created")
+			assert.True(t, destroyOnCreateError(err),
+				"a create-path timeout must still trigger cleanup")
+		})
+	})
 }

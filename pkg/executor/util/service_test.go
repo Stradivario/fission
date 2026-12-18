@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	fv1 "github.com/fission/fission/pkg/apis/core/v1"
@@ -21,15 +20,13 @@ import (
 // managed-by label set, instanceID annotation set, a concrete selector/ports.
 func desiredService(name, instanceID string) *apiv1.Service {
 	return &apiv1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-			Labels: map[string]string{
-				fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
-				"app":                "desired",
-			},
-			Annotations: map[string]string{
-				fv1.EXECUTOR_INSTANCEID_LABEL: instanceID,
-			},
+		Name: name,
+		Labels: map[string]string{
+			fv1.MANAGED_BY_LABEL: fv1.MANAGED_BY_VALUE,
+			"app":                "desired",
+		},
+		Annotations: map[string]string{
+			fv1.EXECUTOR_INSTANCEID_LABEL: instanceID,
 		},
 		Spec: apiv1.ServiceSpec{
 			Selector: map[string]string{"fn": name},
@@ -71,12 +68,10 @@ func TestCreateOrAdoptService(t *testing.T) {
 	t.Run("adopts orphan missing managed-by label", func(t *testing.T) {
 		t.Parallel()
 		orphan := &apiv1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name, Namespace: ns,
-				Labels:      map[string]string{"app": "old"}, // no managed-by label -> orphan
-				Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: instanceID},
-			},
-			Spec: apiv1.ServiceSpec{Selector: map[string]string{"fn": "stale"}, Type: apiv1.ServiceTypeClusterIP},
+			Name: name, Namespace: ns,
+			Labels:      map[string]string{"app": "old"}, // no managed-by label -> orphan
+			Annotations: map[string]string{fv1.EXECUTOR_INSTANCEID_LABEL: instanceID},
+			Spec:        apiv1.ServiceSpec{Selector: map[string]string{"fn": "stale"}, Type: apiv1.ServiceTypeClusterIP},
 		}
 		client := fake.NewClientset(orphan)
 
@@ -86,6 +81,22 @@ func TestCreateOrAdoptService(t *testing.T) {
 		require.NotNil(t, got)
 		assert.Equal(t, fv1.MANAGED_BY_VALUE, got.Labels[fv1.MANAGED_BY_LABEL], "orphan should gain the managed-by label")
 		assert.Equal(t, map[string]string{"fn": name}, got.Spec.Selector, "spec selector should be overwritten from desired")
+	})
+
+	t.Run("re-points a managed service whose selector drifted", func(t *testing.T) {
+		t.Parallel()
+		// same instance, managed-by set: only the selector is stale (the
+		// function's environment was re-created, its UID is in the selector)
+		stale := desiredService(name, instanceID)
+		stale.Namespace = ns
+		stale.Spec.Selector = map[string]string{"fn": name, "environmentUid": "old"}
+		client := fake.NewClientset(stale)
+
+		got, created, err := CreateOrAdoptService(t.Context(), client, logr.Discard(), instanceID, ns, desiredService(name, instanceID))
+		require.NoError(t, err)
+		assert.False(t, created)
+		require.NotNil(t, got)
+		assert.Equal(t, map[string]string{"fn": name}, got.Spec.Selector, "a drifted selector leaves the service without endpoints")
 	})
 
 	t.Run("adopts service owned by a different instance", func(t *testing.T) {

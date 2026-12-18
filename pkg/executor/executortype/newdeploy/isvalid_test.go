@@ -23,13 +23,13 @@ import (
 )
 
 func svcObj(ns, name string) *apiv1.Service {
-	return &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+	return &apiv1.Service{Namespace: ns, Name: name}
 }
 
 func deplObj(ns, name string, available int32) *appsv1.Deployment {
 	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
-		Status:     appsv1.DeploymentStatus{AvailableReplicas: available},
+		Namespace: ns, Name: name,
+		Status: appsv1.DeploymentStatus{AvailableReplicas: available},
 	}
 }
 
@@ -59,6 +59,16 @@ func TestNewdeployIsValid(t *testing.T) {
 
 	t.Run("invalid when the deployment has no available replicas", func(t *testing.T) {
 		d := newDeploy(svcObj("default", "fn-svc"), deplObj("default", "fn-dep", 0))
+		assert.False(t, d.IsValid(t.Context(), fsvcWith(svcRef, deplRef)))
+	})
+
+	t.Run("invalid while the scale-in is not reflected in the status yet", func(t *testing.T) {
+		zero := int32(0)
+		depl := deplObj("default", "fn-dep", 1)
+		depl.Generation = 2
+		depl.Spec.Replicas = &zero
+		depl.Status.ObservedGeneration = 1
+		d := newDeploy(svcObj("default", "fn-svc"), depl)
 		assert.False(t, d.IsValid(t.Context(), fsvcWith(svcRef, deplRef)))
 	})
 

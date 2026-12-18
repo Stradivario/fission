@@ -1,0 +1,44 @@
+{{- /*
+Leader election (feature fission-high-availability): the executor,
+buildermgr, timer and kubewatcher take their lease in the release namespace
+(`<release ns>/fission-<component>`), but their generated Roles live in the
+default / function / builder namespaces - with leaderElection.enabled no copy
+could read its lease, none became leader and the component stopped (found on
+a 3-copy staging install, chart 1.30.5). This Role grants exactly the lease +
+event rights there. (tenantController and mqt_keda carry their own.)
+*/ -}}
+{{- $components := list -}}
+{{- range $c := list "executor" "buildermgr" "timer" "kubewatcher" -}}
+{{- if dig "leaderElection" "enabled" false (index $.Values $c | default dict) -}}
+{{- $components = append $components $c -}}
+{{- end -}}
+{{- end -}}
+{{- if $components }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fission-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"
+rules:
+{{- include "leases-kuberules" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fission-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fission-leader-election
+subjects:
+{{- range $components }}
+  - kind: ServiceAccount
+    name: fission-{{ . }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}

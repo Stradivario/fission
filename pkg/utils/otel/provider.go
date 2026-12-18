@@ -7,6 +7,7 @@ package otel
 import (
 	"context"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +17,6 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	otellogglobal "go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -53,8 +53,8 @@ type OtelConfig struct {
 // (comma-separated exporter names); the exact token "otlp" turns on metric push
 // (a token match, not a substring, so "otlphttp"/"notlp" do not enable it).
 func parseOtelConfig() OtelConfig {
-	config := OtelConfig{}
-	config.endpoint = os.Getenv(OtelEndpointEnvVar)
+	config := OtelConfig{
+		endpoint: os.Getenv(OtelEndpointEnvVar)}
 	insecure, err := strconv.ParseBool(os.Getenv(OtelInsecureEnvVar))
 	if err != nil {
 		insecure = true
@@ -193,7 +193,7 @@ func InitProvider(ctx context.Context, logger logr.Logger, serviceName string) (
 			sdklog.WithResource(res),
 			sdklog.WithProcessor(sdklog.NewBatchProcessor(logExporter)),
 		)
-		otellogglobal.SetLoggerProvider(loggerProvider)
+		otel.SetLoggerProvider(loggerProvider)
 	}
 
 	// Shutdown will flush any remaining spans/logs and shut down the exporters.
@@ -238,5 +238,10 @@ func OtelEnvForContainer() []apiv1.EnvVar {
 
 		}
 	}
+	// os.Environ follows the process environment, whose order is not stable
+	// across restarts of the same pod spec. The list lands in every function
+	// pod template, so an unsorted list made each new executor "change" every
+	// template and roll every function (2026-11-30).
+	slices.SortFunc(otelEnvs, func(a, b apiv1.EnvVar) int { return strings.Compare(a.Name, b.Name) })
 	return otelEnvs
 }

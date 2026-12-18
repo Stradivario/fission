@@ -62,6 +62,7 @@ spec:
         {{- include "coverage.volumemount" . | indent 8 }}
         {{- end }}
       serviceAccountName: fission-tenant-controller
+      {{- include "fission.spreadAcrossNodes" (list "tenantcontroller" (dig "replicas" 1 (.Values.tenantController | default dict))) | nindent 6 }}
       {{- if .Values.coverage.enabled }}
       volumes:
       {{- include "coverage.volume" . | indent 6 }}

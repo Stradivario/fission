@@ -55,6 +55,7 @@ spec:
         {{- include "coverage.volumemount" . | indent 8 }}
         {{- end }}
       serviceAccountName: fission-kubewatcher
+      {{- include "fission.spreadAcrossNodes" (list "kubewatcher" (dig "replicas" 1 (.Values.kubewatcher | default dict))) | nindent 6 }}
       {{- if .Values.coverage.enabled }}
       volumes:
       {{- include "coverage.volume" . | indent 6 }}
