@@ -1939,6 +1939,15 @@ internalAuth:
   ## not pruned.
   ##
   existingSecret: ""
+  ## verifyRouterInternal: false keeps HMAC enforcement on storagesvc, executor,
+  ## fetcher and builder but stops the router from VERIFYING signatures on its
+  ## internal listener (:8889); the router still holds the key and signs its own
+  ## calls. For installs whose in-cluster callers of router-internal cannot sign
+  ## (federation gateways, MCP servers, platform services): which namespace a
+  ## caller may invoke is then decided by router.enforceSameNamespaceInvocation,
+  ## which this requires (the chart refuses to render without it).
+  ## Default true (upstream behaviour: verify).
+  verifyRouterInternal: true
 
 ## eventHooks pushes package-build and function-deploy lifecycle events to a
 ## designated target, so consumers stop polling `fission package info` /

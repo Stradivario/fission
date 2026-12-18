@@ -36,6 +36,27 @@ transport with `hmacauth.ServiceSigner(ServiceRouterInternal)`, and pass
 `FISSION_INTERNAL_AUTH_SECRET` to the connector Deployment via
 `pkg/mqtrigger/scalermanager.go`), and likewise for the federation gateway.
 
+## Enabling it while router-internal stays unsigned (`verifyRouterInternal: false`)
+
+Middle ground for installs whose router-internal callers cannot sign yet
+(Lambforge: federation gateways, MCP servers, platform services):
+
+```bash
+helm upgrade fission ... --set internalAuth.enabled=true \
+  --set internalAuth.verifyRouterInternal=false   # needs router.enforceSameNamespaceInvocation=true
+```
+
+- storagesvc `/v1/archive`, executor, fetcher and builder **enforce**
+  signatures (per-namespace derived keys under dynamic tenancy), so a tenant
+  can no longer list or fetch other namespaces' archives.
+- The router keeps the key and **signs** its own calls (executor), but does
+  not **verify** on `:8889` (env `ROUTER_INTERNAL_VERIFY_HMAC=false`,
+  `pkg/router/router.go` `internalListenerVerifies`). The same-namespace
+  guard decides which namespace a caller may invoke; without the guard the
+  chart refuses to render and the router keeps verifying (fail closed).
+- router-internal therefore behaves exactly as with internalAuth off today:
+  unsigned callers (gateway, MCP, KEDA connectors) keep working.
+
 ## Operational note (all-or-nothing)
 
 `internalAuth.enabled` drives **8 components** (storagesvc, buildermgr, executor,

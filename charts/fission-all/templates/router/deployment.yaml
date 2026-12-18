@@ -88,6 +88,13 @@ spec:
         - name: ROUTER_ENFORCE_SAME_NAMESPACE_INVOCATION
           value: "true"
         {{- end }}
+        {{- if and .Values.internalAuth.enabled (eq (toString .Values.internalAuth.verifyRouterInternal) "false") }}
+        {{- if not .Values.router.enforceSameNamespaceInvocation }}
+        {{- fail "internalAuth.verifyRouterInternal=false needs router.enforceSameNamespaceInvocation=true: without the guard any pod could invoke any namespace's functions on router-internal" }}
+        {{- end }}
+        - name: ROUTER_INTERNAL_VERIFY_HMAC
+          value: "false"
+        {{- end }}
         {{- if .Values.router.allowedNamespaces }}
         - name: ROUTER_ALLOWED_NAMESPACES
           value: {{ join "," .Values.router.allowedNamespaces | quote }}

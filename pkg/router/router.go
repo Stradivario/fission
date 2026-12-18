@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -514,28 +515,10 @@ func serve(ctx context.Context, logger logr.Logger, mgr *errgroup.Group, opts Op
 	// body, so the request-id header it sets post-verification never
 	// participates in the signature.
 	internalHandlerInner := otelUtils.GetHandlerWithOTEL(correlation.Middleware(internalMR), "fission-router-internal")
-	// Use the per-service derived key for ServiceRouterInternal so a
-	// leak of the router's runtime memory cannot forge requests on
-	// other Fission internal channels (storagesvc, fetcher, builder,
-	// executor). See docs/internal-auth/00-design.md.
-	verifier := hmacauth.ServiceVerifier(master, masterOld, hmacauth.ServiceRouterInternal, hmacauth.VerifierOpts{
-		SkewSec: 60,
-		// Cap the request body the verifier will buffer before the
-		// signature check; see internalListenerMaxBodyBytes for the
-		// rationale behind 64 MiB.
-		MaxBodyBytes: internalListenerMaxBodyBytes,
-		Logger:       logger.WithName("internal-hmac"),
-	})
-	// DenyAllCORS wraps the verifier so a browser-driven cross-origin
-	// preflight against this listener is rejected with 403 before HMAC
-	// even buffers the body. SecurityHeaders is outermost so every
-	// response (including 401s from the verifier) carries nosniff and
-	// Vary: Origin. The internal listener has no legitimate browser
-	// caller — kubewatcher, timer, mqtrigger, canaryconfigmgr, executor,
-	// and buildermgr all run pod-to-pod.
-	internalHandler := httpsecurity.SecurityHeaders(
-		httpsecurity.DenyAllCORS(verifier(internalHandlerInner)),
-	)
+	// Verified unless ROUTER_INTERNAL_VERIFY_HMAC=false with the
+	// same-namespace guard on (internalListenerVerifies).
+	internalHandler := internalListenerHandler(logger, internalHandlerInner, master, masterOld,
+		internalListenerVerifies(logger, os.Getenv(InternalVerifyHMACEnv), os.Getenv(EnforceSameNamespaceInvocationEnv)))
 	mgr.Go(func() error {
 		httpserver.Serve(ctx, logger, mgr, httpserver.ServerOptions{
 			Name: "router-internal", Addr: strconv.Itoa(opts.InternalPort), Listener: opts.InternalListener, Handler: internalHandler,
@@ -951,4 +934,56 @@ func Start(ctx context.Context, clientGen crd.ClientGeneratorInterface, logger l
 	}
 
 	return crMgr.Start(ctx)
+}
+
+// InternalVerifyHMACEnv, when "false", stops the router from VERIFYING HMAC
+// signatures on its internal listener while it keeps the internal-auth key to
+// SIGN its own calls (executor, ...). Lambforge fork: with internalAuth on,
+// storagesvc / executor / fetcher / builder enforce signatures, while
+// router-internal stays reachable by unsigned in-cluster callers (federation
+// gateways, MCP servers, platform services) that cannot sign today. Honoured
+// only together with the same-namespace guard
+// (ROUTER_ENFORCE_SAME_NAMESPACE_INVOCATION=true), which then is what decides
+// which namespace a caller may invoke. Unset or anything but "false" = verify.
+const InternalVerifyHMACEnv = "ROUTER_INTERNAL_VERIFY_HMAC"
+
+// internalListenerVerifies decides whether the internal listener verifies
+// HMAC signatures. Verification is skipped only when explicitly turned off
+// AND the same-namespace guard is on; turned off without the guard it keeps
+// verifying (fail closed) and says so.
+func internalListenerVerifies(logger logr.Logger, verifyEnv, guardEnv string) bool {
+	verify, err := strconv.ParseBool(strings.TrimSpace(verifyEnv))
+	if err != nil || verify {
+		return true
+	}
+	if guard, _ := strconv.ParseBool(strings.TrimSpace(guardEnv)); !guard {
+		logger.Error(nil, "ignoring "+InternalVerifyHMACEnv+"=false: it needs "+EnforceSameNamespaceInvocationEnv+"=true; the internal listener keeps verifying HMAC signatures")
+		return true
+	}
+	logger.Info("internal listener does not verify HMAC signatures (" + InternalVerifyHMACEnv + "=false); the same-namespace guard decides which namespace a caller may invoke")
+	return false
+}
+
+// internalListenerHandler wraps the internal mux: DenyAllCORS so a
+// browser-driven cross-origin preflight is rejected with 403 before HMAC even
+// buffers the body, SecurityHeaders outermost so every response (including
+// 401s from the verifier) carries nosniff and Vary: Origin. The internal
+// listener has no legitimate browser caller. With verify, the per-service
+// derived key for ServiceRouterInternal is used, so a leak of the router's
+// runtime memory cannot forge requests on other Fission internal channels
+// (see docs/internal-auth/00-design.md); an empty master is the verifier's
+// pass-through mode.
+func internalListenerHandler(logger logr.Logger, inner http.Handler, master, masterOld []byte, verify bool) http.Handler {
+	if !verify {
+		return httpsecurity.SecurityHeaders(httpsecurity.DenyAllCORS(inner))
+	}
+	verifier := hmacauth.ServiceVerifier(master, masterOld, hmacauth.ServiceRouterInternal, hmacauth.VerifierOpts{
+		SkewSec: 60,
+		// Cap the request body the verifier will buffer before the
+		// signature check; see internalListenerMaxBodyBytes for the
+		// rationale behind 64 MiB.
+		MaxBodyBytes: internalListenerMaxBodyBytes,
+		Logger:       logger.WithName("internal-hmac"),
+	})
+	return httpsecurity.SecurityHeaders(httpsecurity.DenyAllCORS(verifier(inner)))
 }
